@@ -1,0 +1,122 @@
+name: Visionary iOS — IPA non signé
+
+# Ce dépôt PUBLIC ne contient que ce fichier. Il compile l'app iPhone dont le
+# code reste PRIVÉ dans Fifoudu388/visionary (dossier ios/), sur un runner macOS
+# gratuit et sans limite de minutes (dépôt public). Aucun fichier source n'est
+# copié dans les artefacts ou les logs : seul l'IPA non signé est publié.
+#
+# Secret requis : PRIVATE_REPO_TOKEN (jeton GitHub à accès fin, lecture du
+# contenu du dépôt privé). Voir ios/README.md du dépôt privé.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/ios.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: visionary-ios-ipa
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Compiler l'IPA (non signé)
+    runs-on: macos-15
+    steps:
+      - name: Récupérer le code privé Visionary (dossier ios/)
+        uses: actions/checkout@v4
+        with:
+          repository: Fifoudu388/visionary
+          ref: main
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: ios
+          persist-credentials: false
+
+      - name: Installer XcodeGen
+        run: brew install xcodegen
+
+      - name: Générer le projet Xcode
+        working-directory: ios/ios
+        run: xcodegen generate
+
+      - name: Compiler l'archive (sans signature)
+        working-directory: ios/ios
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -project Visionary.xcodeproj \
+            -scheme Visionary \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$RUNNER_TEMP/Visionary.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" \
+            -quiet
+
+      - name: Empaqueter l'IPA non signé
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/Visionary.xcarchive/Products/Applications/Visionary.app"
+          test -d "$APP"
+          rm -rf "$RUNNER_TEMP/Payload" "$RUNNER_TEMP/Visionary-unsigned.ipa"
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/Payload/"
+          (cd "$RUNNER_TEMP" && zip -qry Visionary-unsigned.ipa Payload)
+          ls -lh "$RUNNER_TEMP/Visionary-unsigned.ipa"
+
+      - name: Vérifier que l'IPA ne contient aucun fichier source
+        run: |
+          set -euo pipefail
+          IPA="$RUNNER_TEMP/Visionary-unsigned.ipa"
+          LIST="$RUNNER_TEMP/ipa-liste.txt"
+          unzip -Z1 "$IPA" > "$LIST"
+          SUSPECT=$(grep -Ei '\.(swift|m|mm|h|pbxproj|xcodeproj|xcworkspace|xcconfig|md|yml|yaml|sh|php|js|ts|json)$|(^|/)\.git|(^|/)\.github/' "$LIST" || true)
+          if [ -n "$SUSPECT" ]; then
+            echo "::error::L'IPA contient autre chose que l'application compilée."
+            echo "$SUSPECT"
+            exit 1
+          fi
+          echo "Contenu de l'IPA (application compilée uniquement) :"
+          cat "$LIST"
+
+      - name: Publier l'IPA en artefact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Visionary-unsigned-ipa
+          path: ${{ runner.temp }}/Visionary-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publier la release ios-latest
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Télécharger l'IPA
+        uses: actions/download-artifact@v4
+        with:
+          name: Visionary-unsigned-ipa
+          path: dist
+
+      - name: Créer ou mettre à jour la release « ios-latest »
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="ios-latest"
+          NAME="Visionary iOS — dernier build"
+          NOTES="IPA non signé de Visionary pour iPhone, compilé depuis le dépôt privé Fifoudu388/visionary (build ${GITHUB_SHA}). Installe-le avec SideStore : importe le fichier .ipa, SideStore le signe avec ton compte Apple gratuit."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$NAME" --notes "$NOTES"
+          else
+            gh release create "$TAG" --target "${GITHUB_SHA}" --title "$NAME" --notes "$NOTES"
+          fi
+          gh release upload "$TAG" dist/Visionary-unsigned.ipa --clobber
